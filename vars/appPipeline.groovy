@@ -36,7 +36,7 @@ def call(Map cfg = [:]) {
             }
 
             stage('Build') {
-                steps { sh 'docker build -t $IMAGE:$TAG .' }
+                steps { sh 'docker build -t $IMAGE:prod-$BUILD_NUMBER .' }
             }
 
             stage('Push') {
@@ -45,7 +45,7 @@ def call(Map cfg = [:]) {
                             usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
                         sh '''
                             echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
-                            docker push $IMAGE:$TAG
+                            docker push $IMAGE:prod-$BUILD_NUMBER
                         '''
                     }
                 }
