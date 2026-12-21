@@ -1,100 +1,107 @@
-def call(Map config = [:]) {
+// vars/deployApp.groovy
+def call(Map cfg = [:]) {
+
+    ['gitUrl', 'branch', 'dockerImage', 'serverUser', 'serverIp',
+     'containerName', 'portMapping'].each { key ->
+        if (!cfg[key]) {
+            error "deployApp: parameter '${key}' wajib diisi"
+        }
+    }
+
+    def tag        = cfg.imageTag ?: 'latest'
+    def dockerCred = cfg.dockerCredentialsId ?: 'dockerhub'
+    def sshCred    = cfg.sshCredentialsId ?: 'server2-key'
+
     pipeline {
         agent any
 
+        triggers { githubPush() }
+
         environment {
-            BRANCH_NAME         = "${config.branch ?: '*/main'}"
-            GIT_CRED_ID         = "${config.gitCredentialsId ?: 'github-credentials'}"
-            GIT_URL             = "${config.gitUrl}"
-            DOCKER_IMAGE        = "${config.dockerImage}"
-            IMAGE_TAG           = "${config.imageTag ?: 'latest'}"
-            SERVER_USER         = "${config.serverUser ?: 'ubuntu'}"
-            SERVER_IP           = "${config.serverIp}"
-            CONTAINER_NAME      = "${config.containerName}"
-            PORT_MAPPING        = "${config.portMapping ?: '8080:8080'}"
-            DISCORD_WEBHOOK_URL = "${config.discordWebhookUrl ?: ''}"
+            IMAGE     = "${cfg.dockerImage}"
+            TAG       = "${tag}"
+            TARGET    = "${cfg.serverUser}@${cfg.serverIp}"
+            APP_NAME  = "${cfg.containerName}"
+            PORT_MAP  = "${cfg.portMapping}"
         }
 
         stages {
-            stage('Start Notification') {
-                when {
-                    expression { return env.DISCORD_WEBHOOK_URL != '' }
-                }
-                steps {
-                    script {
-                        sendDiscordAlert(
-                            "🚀 **DEPLOY DIMULAI**\\n**Service:** `${CONTAINER_NAME}`\\n**Branch:** `${BRANCH_NAME}`\\n**Build:** `#${env.BUILD_NUMBER}`"
-                        )
-                    }
-                }
-            }
-
             stage('Checkout') {
                 steps {
-                    checkout scmGit(
-                        branches: [[name: "${BRANCH_NAME}"]],
-                        extensions: [],
-                        userRemoteConfigs: [[
-                            credentialsId: "${GIT_CRED_ID}",
-                            url: "${GIT_URL}"
-                        ]]
-                    )
+                    checkout([$class: 'GitSCM',
+                        branches: [[name: cfg.branch]],
+                        userRemoteConfigs: [[url: cfg.gitUrl,
+                                             credentialsId: cfg.gitCredentialsId]]])
                 }
             }
 
-            stage('Build and Push') {
+            stage('Build') {
+                steps { sh 'docker build -t $IMAGE:$TAG .' }
+            }
+
+            stage('Push') {
                 steps {
-                    sh """
-                        docker build -t ${DOCKER_IMAGE}:${IMAGE_TAG} .
-                        docker push ${DOCKER_IMAGE}:${IMAGE_TAG}
-                        docker rmi ${DOCKER_IMAGE}:${IMAGE_TAG}
-                    """
+                    withCredentials([usernamePassword(credentialsId: dockerCred,
+                            usernameVariable: 'DH_USER', passwordVariable: 'DH_TOKEN')]) {
+                        sh '''
+                            echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+                            docker push $IMAGE:$TAG
+                        '''
+                    }
                 }
             }
 
             stage('Deploy') {
                 steps {
-                    sh """
-                        ssh -o StrictHostKeyChecking=no ${SERVER_USER}@${SERVER_IP} '
-                            docker pull ${DOCKER_IMAGE}:${IMAGE_TAG}
-                            docker stop ${CONTAINER_NAME} || true
-                            docker rm ${CONTAINER_NAME} || true
-                            docker run -d --name ${CONTAINER_NAME} -p ${PORT_MAPPING} ${DOCKER_IMAGE}:${IMAGE_TAG}
-                        '
-                    """
+                    // compose.yaml dibuat dari parameter Jenkinsfile
+                    writeFile file: 'compose.deploy.yaml', text: """services:
+  app:
+    image: "${cfg.dockerImage}:${tag}"
+    container_name: "${cfg.containerName}"
+    ports:
+      - "${cfg.portMapping}"
+    restart: unless-stopped
+"""
+                    withCredentials([file(credentialsId: sshCred, variable: 'KEY')]) {
+                        sh '''
+                            OPT="-i $KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+                            ssh $OPT $TARGET "mkdir -p $APP_NAME"
+                            scp $OPT compose.deploy.yaml $TARGET:$APP_NAME/compose.yaml
+                            ssh $OPT $TARGET "cd $APP_NAME &&
+                                docker compose pull &&
+                                docker compose up -d"
+                        '''
+                    }
                 }
             }
         }
 
         post {
             success {
-                script {
-                    if (env.DISCORD_WEBHOOK_URL != '') {
-                        sendDiscordAlert(
-                            "✅ **DEPLOY BERHASIL**\\n**Service:** `${CONTAINER_NAME}`\\n**Image:** `${DOCKER_IMAGE}:${IMAGE_TAG}`\\n**Server:** `${SERVER_IP}`\\n**Build:** `#${env.BUILD_NUMBER}`"
-                        )
-                    }
-                }
+                script { notifyDiscord(cfg.discordWebhookUrl, 'BERHASIL') }
             }
             failure {
-                script {
-                    if (env.DISCORD_WEBHOOK_URL != '') {
-                        sendDiscordAlert(
-                            "❌ **DEPLOY GAGAL**\\n**Service:** `${CONTAINER_NAME}`\\n**Build:** `#${env.BUILD_NUMBER}`\\nCek detail log di: ${env.BUILD_URL}"
-                        )
-                    }
-                }
+                script { notifyDiscord(cfg.discordWebhookUrl, 'GAGAL') }
             }
             always {
-                cleanWs()
+                sh 'docker rmi $IMAGE:$TAG || true'
+                sh 'docker logout || true'
             }
         }
     }
 }
 
-def sendDiscordAlert(String message) {
-    def payload = "{\"content\": \"${message}\"}"
-    writeFile file: 'discord_payload.json', text: payload
-    sh 'curl -s -H "Content-Type: application/json" -X POST -d @discord_payload.json "$DISCORD_WEBHOOK_URL"'
-    sh 'rm -f discord_payload.json'
+// Kirim notifikasi; dilewati jika webhook kosong
+def notifyDiscord(String url, String status) {
+    if (!url) return
+
+    withEnv(["WEBHOOK=${url}",
+             "MSG=Deploy ${env.JOB_NAME} #${env.BUILD_NUMBER}: ${status}"]) {
+        // set +x supaya URL webhook tidak tampil di log
+        sh '''
+            set +x
+            curl -fsS -H "Content-Type: application/json" \
+                 -d "{\\"content\\": \\"$MSG\\"}" "$WEBHOOK" || true
+        '''
+    }
 }
