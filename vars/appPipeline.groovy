@@ -51,6 +51,13 @@ def call(Map cfg = [:]) {
                 }
             }
 
+            stage('Approval') {
+                when { expression { cfg.approval == true } }
+                steps {
+                    input message: "Deploy ${tag} ke ${cfg.containerName}?", ok: 'Deploy'
+                }
+            }
+
             stage('Deploy') {
                 steps {
                     // compose.yaml dibuat dari parameter Jenkinsfile
